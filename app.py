@@ -100,20 +100,16 @@ def duration_seconds(value):
         return None
 
 def duration_alert(value):
-    """Yellow for under 20 seconds; red for over 7 minutes."""
+    """Under 20 seconds is normal; over 7 minutes is flagged red."""
     seconds = duration_seconds(value)
     if seconds is None:
         return "N/A"
-    if seconds < 20:
-        return "SHORT (<20 sec)"
     if seconds > 7 * 60:
         return "LONG (>7 min)"
     return "Normal"
 
 def style_duration_alert(dataframe):
     def color_alert(value):
-        if value == "SHORT (<20 sec)":
-            return "background-color: #FFF2CC; color: #7F6000; font-weight: 600"
         if value == "LONG (>7 min)":
             return "background-color: #F4CCCC; color: #990000; font-weight: 600"
         return ""
@@ -210,9 +206,12 @@ def to_excel(details, daily, master):
             emp_daily = daily[daily["Employee"] == emp]
             daily_count = len(emp_daily)
             avg_accuracy = emp_daily["Accuracy %"].mean()
+            first_start = emp_daily["Started_dt"].min()
+            last_end = emp_daily["Completed_dt"].max()
             summary.append({"Employee": emp, "Master Tasks": total, "Delivered/Matched": delivered,
-                            "Not Found": missing, "Daily Entries": daily_count, "Double Punches": doubles,
-                            "Completion %": delivered / total if total else 0,
+                            "Not Found": missing, "Daily Entries": daily_count,
+                            "First Task Start": first_start, "Last Task End": last_end,
+                            "Double Punches": doubles, "Completion %": delivered / total if total else 0,
                             "Average Data Accuracy (%)": avg_accuracy})
         pd.DataFrame(summary).to_excel(writer, index=False, sheet_name="Dashboard")
         details.to_excel(writer, index=False, sheet_name="Employee-wise List")
@@ -221,14 +220,10 @@ def to_excel(details, daily, master):
         headers = {cell.value: cell.column for cell in ws[1]}
         alert_col = headers.get("Duration Alert")
         if alert_col:
-            yellow = PatternFill(fill_type="solid", fgColor="FFF2CC")
             red = PatternFill(fill_type="solid", fgColor="F4CCCC")
             for row_num in range(2, ws.max_row + 1):
                 cell = ws.cell(row=row_num, column=alert_col)
-                if cell.value == "SHORT (<20 sec)":
-                    cell.fill = yellow
-                    cell.font = Font(color="7F6000", bold=True)
-                elif cell.value == "LONG (>7 min)":
+                if cell.value == "LONG (>7 min)":
                     cell.fill = red
                     cell.font = Font(color="990000", bold=True)
     output.seek(0)
@@ -248,15 +243,20 @@ def to_pdf(details, master, daily):
                             topMargin=12*mm, bottomMargin=12*mm)
     styles = getSampleStyleSheet()
     story = [Paragraph("Daily Delivery Monitoring Report", styles["Title"]),
-             Paragraph(f"Daily entries for selected employees: {len(daily)}", styles["Normal"]), Spacer(1, 8)]
-    data = [["Employee", "Master", "Delivered", "Not found", "Double punches", "Avg. accuracy"]]
+             Paragraph(f"Daily entries for selected employees: {len(daily)}", styles["Normal"]),
+             Paragraph("Duration rule: under 20 seconds = Normal; over 7 minutes = Red alert.", styles["Normal"]), Spacer(1, 8)]
+    data = [["Employee", "Master", "Delivered", "Not found", "First task start", "Last task end", "Double punches", "Avg. accuracy"]]
     for emp in EMPLOYEE_NAMES:
         m = master[master["Employee"] == emp]
         d = details[(details["Employee"] == emp) & (details["Master ID"].astype(str) != "")]
         emp_daily = daily[daily["Employee"] == emp]
         avg_accuracy = emp_daily["Accuracy %"].mean()
+        first_start = emp_daily["Started_dt"].min()
+        last_end = emp_daily["Completed_dt"].max()
         data.append([emp, len(m), int(d["Delivery Status"].isin(["Delivered","Review match"]).sum()),
                      int((d["Delivery Status"] == "Not found in daily report").sum()),
+                     first_start.strftime("%d-%b %H:%M") if pd.notna(first_start) else "N/A",
+                     last_end.strftime("%d-%b %H:%M") if pd.notna(last_end) else "N/A",
                      int(d["Double Punch"].astype(str).str.startswith("DOUBLE PUNCH").sum()),
                      f"{avg_accuracy:.2f}%" if pd.notna(avg_accuracy) else "N/A"])
     table = Table(data, repeatRows=1)
@@ -280,9 +280,6 @@ def to_pdf(details, master, daily):
                                 ("FONTSIZE",(0,0),(-1,-1),7),
                                 ("VALIGN",(0,0),(-1,-1),"TOP"),
                                 ("PADDING",(0,0),(-1,-1),4)] +
-                               [("BACKGROUND", (7, i), (7, i), colors.HexColor("#FFF2CC"))
-                                for i, record in enumerate(details.to_dict("records"), start=1)
-                                if record.get("Duration Alert") == "SHORT (<20 sec)"] +
                                [("BACKGROUND", (7, i), (7, i), colors.HexColor("#F4CCCC"))
                                 for i, record in enumerate(details.to_dict("records"), start=1)
                                 if record.get("Duration Alert") == "LONG (>7 min)"]))
@@ -330,15 +327,20 @@ if daily_file and master_file:
                 m = master[master["Employee"] == emp]
                 d = master_records[master_records["Employee"] == emp]
                 done = int(d["Delivery Status"].isin(["Delivered","Review match"]).sum())
+                emp_daily = focus_daily[focus_daily["Employee"] == emp]
+                first_start = emp_daily["Started_dt"].min()
+                last_end = emp_daily["Completed_dt"].max()
                 summary_rows.append({"Employee":emp, "Master tasks":len(m), "Delivered":done,
                                      "Not found":int((d["Delivery Status"]=="Not found in daily report").sum()),
-                                     "Daily entries":int((focus_daily["Employee"]==emp).sum()),
+                                     "Daily entries":len(emp_daily),
+                                     "First task start":first_start.strftime("%d-%b-%Y %H:%M:%S") if pd.notna(first_start) else "N/A",
+                                     "Last task end":last_end.strftime("%d-%b-%Y %H:%M:%S") if pd.notna(last_end) else "N/A",
                                      "Double punches":int(d["Double Punch"].astype(str).str.startswith("DOUBLE PUNCH").sum()),
                                      "Completion":f"{done/len(m):.1%}" if len(m) else "0%",
-                                     "Average data accuracy": (f"{focus_daily.loc[focus_daily['Employee']==emp, 'Accuracy %'].mean():.2f}%"
-                                                               if pd.notna(focus_daily.loc[focus_daily['Employee']==emp, 'Accuracy %'].mean()) else "N/A")})
+                                     "Average data accuracy": (f"{emp_daily['Accuracy %'].mean():.2f}%"
+                                                               if pd.notna(emp_daily['Accuracy %'].mean()) else "N/A")})
             st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
-            st.markdown("**Delivery duration alerts:** 🟨 Yellow = less than 20 seconds · 🟥 Red = more than 7 minutes · Normal = 20 seconds to 7 minutes inclusive")
+            st.markdown("**Delivery duration rules:** Under 20 seconds = Normal · More than 7 minutes = 🟥 Red alert · 20 seconds to 7 minutes = Normal")
             st.subheader("Missing deliveries")
             missing_df = master_records[master_records["Delivery Status"]=="Not found in daily report"][["Employee","Master Customer","Master ID","Delivery Status"]]
             if missing_df.empty:
@@ -358,7 +360,7 @@ if daily_file and master_file:
                                            default=sorted(emp_df["Delivery Status"].dropna().unique()))
             emp_df = emp_df[emp_df["Delivery Status"].isin(status_filter)]
             st.dataframe(style_duration_alert(emp_df), use_container_width=True, hide_index=True)
-            st.caption("🟨 Yellow: duration under 20 seconds. 🟥 Red: duration over 7 minutes. Exactly 20 seconds and exactly 7 minutes are treated as normal. Duration uses Time Taken when supplied, otherwise it is calculated from Started and Completed.")
+            st.caption("Under 20 seconds is normal. Durations over 7 minutes are highlighted red. Durations from 20 seconds through 7 minutes are normal. Duration uses Time Taken when supplied, otherwise it is calculated from Started and Completed.")
         st.divider()
         colx, colp = st.columns(2)
         with colx:

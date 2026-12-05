@@ -6,6 +6,7 @@ A local Python + Streamlit app that compares a daily task Excel export with a ma
 - Dashboard with master tasks, delivered/matched, missing, double punches and completion percentage.
 - Employee-wise delivery table with start time, end time, duration, task ID, customer details and the source `Accuracy %` value.
 - Dashboard shows average data accuracy overall and per employee.
+- Employee dashboard summary includes first task start time and last task end time for each employee.
 - Delivery durations under 20 seconds are highlighted yellow; durations over 7 minutes are highlighted red in the employee-wise report and exports.
 - Missing master-list customers are explicitly listed.
 - Repeated customer entries for the same employee are flagged as `DOUBLE PUNCH`.
@@ -39,6 +40,7 @@ A local Python + Streamlit app that compares a daily task Excel export with a ma
 - A high-similarity fuzzy match can be marked `Review match`; it is not silently treated as an exact match.
 - Matching is one-to-one: one daily row can satisfy only one master-list row.
 - Duplicate punches are detected when the same employee has multiple daily rows for the same normalized customer.
+- Durations under 20 seconds are normal; durations over 7 minutes are highlighted red.
 - The app uses `Time Taken` when present; otherwise it calculates duration from `Started` and `Completed`.
 - Data accuracy is read from the daily export `Accuracy %` column and shown per delivery and as an employee/overall average. Missing values are shown as N/A and excluded from averages.
 - Duration alert thresholds: less than 20 seconds = yellow; more than 7 minutes = red. Exactly 20 seconds and exactly 7 minutes are treated as normal. Duration is read from `Time Taken` or calculated from `Started` and `Completed` if missing.
