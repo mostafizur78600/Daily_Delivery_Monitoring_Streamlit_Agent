@@ -78,6 +78,49 @@ def duration_text(row):
         return f"{seconds//3600:02d}:{(seconds%3600)//60:02d}:{seconds%60:02d}"
     return ""
 
+def duration_seconds(value):
+    """Convert exported duration values such as HH:MM:SS to seconds."""
+    if value is None or pd.isna(value):
+        return None
+    if isinstance(value, pd.Timedelta):
+        return max(0, int(value.total_seconds()))
+    if hasattr(value, "hour") and hasattr(value, "minute") and hasattr(value, "second"):
+        return int(value.hour) * 3600 + int(value.minute) * 60 + int(value.second)
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        parts = text.split(":")
+        if len(parts) == 3:
+            return max(0, int(parts[0]) * 3600 + int(parts[1]) * 60 + int(float(parts[2])))
+        if len(parts) == 2:
+            return max(0, int(parts[0]) * 60 + int(float(parts[1])))
+        return max(0, int(float(text)))
+    except (TypeError, ValueError):
+        return None
+
+def duration_alert(value):
+    """Yellow for under 20 seconds; red for over 7 minutes."""
+    seconds = duration_seconds(value)
+    if seconds is None:
+        return "N/A"
+    if seconds < 20:
+        return "SHORT (<20 sec)"
+    if seconds > 7 * 60:
+        return "LONG (>7 min)"
+    return "Normal"
+
+def style_duration_alert(dataframe):
+    def color_alert(value):
+        if value == "SHORT (<20 sec)":
+            return "background-color: #FFF2CC; color: #7F6000; font-weight: 600"
+        if value == "LONG (>7 min)":
+            return "background-color: #F4CCCC; color: #990000; font-weight: 600"
+        return ""
+    if "Duration Alert" not in dataframe.columns:
+        return dataframe
+    return dataframe.style.map(color_alert, subset=["Duration Alert"])
+
 def build_report(daily, master, fuzzy_threshold=0.88):
     records = []
     used_daily = set()
@@ -121,15 +164,15 @@ def build_report(daily, master, fuzzy_threshold=0.88):
                     "Daily Customer": drow["Customer"], "Task ID": drow["Title"],
                     "Delivery Status": status, "Match Type": match_type,
                     "Start Time": drow["Started_dt"], "End Time": drow["Completed_dt"],
-                    "Duration": duration_text(drow), "Data Accuracy (%)": drow["Accuracy %"],
-                    "Double Punch": punch_status, "Daily Task Status": drow["Status"], "Address": drow["Task Address"]
+                    "Duration": duration_text(drow), "Duration Alert": duration_alert(duration_text(drow)),
+                    "Data Accuracy (%)": drow["Accuracy %"], "Double Punch": punch_status, "Daily Task Status": drow["Status"], "Address": drow["Task Address"]
                 })
             else:
                 records.append({
                     "Employee": emp, "Master Customer": mrow["Name"], "Master ID": mrow["Id"],
                     "Daily Customer": "", "Task ID": "", "Delivery Status": "Not found in daily report",
                     "Match Type": "No matching daily customer", "Start Time": pd.NaT, "End Time": pd.NaT,
-                    "Duration": "", "Data Accuracy (%)": pd.NA, "Double Punch": "N/A",
+                    "Duration": "", "Duration Alert": "N/A", "Data Accuracy (%)": pd.NA, "Double Punch": "N/A",
                     "Daily Task Status": "", "Address": ""
                 })
 
@@ -143,8 +186,8 @@ def build_report(daily, master, fuzzy_threshold=0.88):
             "Daily Customer": row["Customer"], "Task ID": row["Title"],
             "Delivery Status": "Daily entry not in master list", "Match Type": "No master-list match",
             "Start Time": row["Started_dt"], "End Time": row["Completed_dt"],
-            "Duration": duration_text(row), "Data Accuracy (%)": row["Accuracy %"],
-            "Double Punch": (f"DOUBLE PUNCH ({punch_counts.get((row['Employee'], row['Customer_norm']), 0)} entries)"
+            "Duration": duration_text(row), "Duration Alert": duration_alert(duration_text(row)),
+            "Data Accuracy (%)": row["Accuracy %"], "Double Punch": (f"DOUBLE PUNCH ({punch_counts.get((row['Employee'], row['Customer_norm']), 0)} entries)"
                              if punch_counts.get((row["Employee"], row["Customer_norm"]), 0) > 1 else "No"),
             "Daily Task Status": row["Status"], "Address": row["Task Address"]
         })
@@ -173,6 +216,21 @@ def to_excel(details, daily, master):
                             "Average Data Accuracy (%)": avg_accuracy})
         pd.DataFrame(summary).to_excel(writer, index=False, sheet_name="Dashboard")
         details.to_excel(writer, index=False, sheet_name="Employee-wise List")
+        from openpyxl.styles import PatternFill, Font
+        ws = writer.sheets["Employee-wise List"]
+        headers = {cell.value: cell.column for cell in ws[1]}
+        alert_col = headers.get("Duration Alert")
+        if alert_col:
+            yellow = PatternFill(fill_type="solid", fgColor="FFF2CC")
+            red = PatternFill(fill_type="solid", fgColor="F4CCCC")
+            for row_num in range(2, ws.max_row + 1):
+                cell = ws.cell(row=row_num, column=alert_col)
+                if cell.value == "SHORT (<20 sec)":
+                    cell.fill = yellow
+                    cell.font = Font(color="7F6000", bold=True)
+                elif cell.value == "LONG (>7 min)":
+                    cell.fill = red
+                    cell.font = Font(color="990000", bold=True)
     output.seek(0)
     return output.getvalue()
 
@@ -207,20 +265,27 @@ def to_pdf(details, master, daily):
                                ("GRID",(0,0),(-1,-1),0.4,colors.grey),
                                ("PADDING",(0,0),(-1,-1),6)]))
     story += [table, Spacer(1, 10), Paragraph("Employee-wise delivery details", styles["Heading2"])]
-    rows = [["Employee","Master customer","Daily customer","Status","Start","End","Duration","Accuracy %","Punch"]]
+    rows = [["Employee","Master customer","Daily customer","Status","Start","End","Duration","Duration alert","Accuracy %","Punch"]]
     for _, r in details.iterrows():
         rows.append([str(r.get("Employee","")), str(r.get("Master Customer",""))[:28],
                      str(r.get("Daily Customer",""))[:28], str(r.get("Delivery Status",""))[:22],
                      str(r.get("Start Time",""))[:16], str(r.get("End Time",""))[:16],
-                     str(r.get("Duration","")), (f"{r.get('Data Accuracy (%)'):.2f}%" if pd.notna(r.get("Data Accuracy (%)")) else "N/A"),
+                     str(r.get("Duration","")), str(r.get("Duration Alert","")),
+                     (f"{r.get('Data Accuracy (%)'):.2f}%" if pd.notna(r.get("Data Accuracy (%)")) else "N/A"),
                      str(r.get("Double Punch",""))[:18]])
-    table2 = Table(rows, repeatRows=1, colWidths=[22*mm,31*mm,31*mm,34*mm,23*mm,23*mm,18*mm,19*mm,28*mm])
+    table2 = Table(rows, repeatRows=1, colWidths=[19*mm,28*mm,28*mm,30*mm,20*mm,20*mm,16*mm,24*mm,17*mm,25*mm])
     table2.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#1F4E78")),
                                 ("TEXTCOLOR",(0,0),(-1,0),colors.white),
                                 ("GRID",(0,0),(-1,-1),0.25,colors.grey),
                                 ("FONTSIZE",(0,0),(-1,-1),7),
                                 ("VALIGN",(0,0),(-1,-1),"TOP"),
-                                ("PADDING",(0,0),(-1,-1),4)]))
+                                ("PADDING",(0,0),(-1,-1),4)] +
+                               [("BACKGROUND", (7, i), (7, i), colors.HexColor("#FFF2CC"))
+                                for i, record in enumerate(details.to_dict("records"), start=1)
+                                if record.get("Duration Alert") == "SHORT (<20 sec)"] +
+                               [("BACKGROUND", (7, i), (7, i), colors.HexColor("#F4CCCC"))
+                                for i, record in enumerate(details.to_dict("records"), start=1)
+                                if record.get("Duration Alert") == "LONG (>7 min)"]))
     story.append(table2)
     doc.build(story)
     buf.seek(0)
@@ -273,6 +338,7 @@ if daily_file and master_file:
                                      "Average data accuracy": (f"{focus_daily.loc[focus_daily['Employee']==emp, 'Accuracy %'].mean():.2f}%"
                                                                if pd.notna(focus_daily.loc[focus_daily['Employee']==emp, 'Accuracy %'].mean()) else "N/A")})
             st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
+            st.markdown("**Delivery duration alerts:** 🟨 Yellow = less than 20 seconds · 🟥 Red = more than 7 minutes · Normal = 20 seconds to 7 minutes inclusive")
             st.subheader("Missing deliveries")
             missing_df = master_records[master_records["Delivery Status"]=="Not found in daily report"][["Employee","Master Customer","Master ID","Delivery Status"]]
             if missing_df.empty:
@@ -282,7 +348,7 @@ if daily_file and master_file:
             extras = report[report["Delivery Status"]=="Daily entry not in master list"]
             if not extras.empty:
                 st.subheader("Daily entries not found in master list")
-                st.dataframe(extras[["Employee","Daily Customer","Task ID","Start Time","End Time","Duration","Data Accuracy (%)","Double Punch"]], use_container_width=True, hide_index=True)
+                st.dataframe(extras[["Employee","Daily Customer","Task ID","Start Time","End Time","Duration","Duration Alert","Data Accuracy (%)","Double Punch"]], use_container_width=True, hide_index=True)
 
         with tab2:
             st.subheader("Employee-wise delivery records")
@@ -291,8 +357,8 @@ if daily_file and master_file:
             status_filter = st.multiselect("Filter delivery status", sorted(emp_df["Delivery Status"].dropna().unique()),
                                            default=sorted(emp_df["Delivery Status"].dropna().unique()))
             emp_df = emp_df[emp_df["Delivery Status"].isin(status_filter)]
-            st.dataframe(emp_df, use_container_width=True, hide_index=True)
-            st.caption("Start/end timestamps come from the Started and Completed columns in the daily export. Duration uses Time Taken when supplied.")
+            st.dataframe(style_duration_alert(emp_df), use_container_width=True, hide_index=True)
+            st.caption("🟨 Yellow: duration under 20 seconds. 🟥 Red: duration over 7 minutes. Exactly 20 seconds and exactly 7 minutes are treated as normal. Duration uses Time Taken when supplied, otherwise it is calculated from Started and Completed.")
         st.divider()
         colx, colp = st.columns(2)
         with colx:
