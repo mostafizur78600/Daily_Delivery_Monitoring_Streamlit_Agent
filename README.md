@@ -1,33 +1,47 @@
-# Employee Delivery Monitoring Agent
+# Daily Delivery Monitoring Agent (Streamlit)
 
-## Updated for the 3 December 2026 task export
-This version detects the task table header below the report metadata automatically. It reads `Started`, `Completed`, `Time Taken`, `Status`, `Employee`, `Title`, `Customer` and task address/check-in fields.
+A local Python + Streamlit app that compares a daily task Excel export with a master customer list. It includes only **BHOLE URANG** and **MINHAJUL ISLAM**, based on the master list's `Owner` column.
 
-## What it provides
-- Management dashboard: delivery counts, completed vs not completed, possible double punches, unmatched records, and master-list completion.
-- Employee-wise page: each task with start time, end time, duration, customer, status, master-match result and duplicate flag. It also lists each employee's master-list assignments not found in the daily report, including employees with no daily punches.
-- Daily, monthly and all-date views.
-- Excel report with delivery log, master reconciliation, duplicate review and employee summary.
-- CSV export for each employee.
-- Optional employee mapping CSV if names differ between daily report and master list.
+## Features
+- Dashboard with master tasks, delivered/matched, missing, double punches and completion percentage.
+- Employee-wise delivery table with start time, end time, duration, task ID, customer details and the source `Accuracy %` value.
+- Dashboard shows average data accuracy overall and per employee.
+- Missing master-list customers are explicitly listed.
+- Repeated customer entries for the same employee are flagged as `DOUBLE PUNCH`.
+- Daily entries that do not match a master-list row are shown separately for audit.
+- Excel and PDF report downloads.
+- Detects the task report header even if the Excel export has title/metadata rows above it.
+
+## Run locally (Windows)
+1. Install Python 3.10 or newer.
+2. Extract this ZIP.
+3. Open PowerShell in the extracted folder.
+4. Create and activate a virtual environment (recommended):
+   ```powershell
+   py -m venv .venv
+   .\.venv\Scripts\Activate.ps1
+   ```
+5. Install dependencies:
+   ```powershell
+   pip install -r requirements.txt
+   ```
+6. Start the app:
+   ```powershell
+   streamlit run app.py
+   ```
+7. Open the local URL printed by Streamlit, usually http://localhost:8501.
+8. Upload the daily task Excel and master-list Excel in the sidebar.
 
 ## Matching logic
-1. Employee + task ID (`Title`) exact match.
-2. If task ID is not an exact match, employee + customer name is used as a fallback.
-3. Repeated same employee + customer on the same date, or repeated employee + task ID, is marked **Possible Double Punch** for manual review.
+- Employee scope is fixed to the two requested employees.
+- Customer names are normalized (case, punctuation and extra spaces removed) before exact matching.
+- A high-similarity fuzzy match can be marked `Review match`; it is not silently treated as an exact match.
+- Matching is one-to-one: one daily row can satisfy only one master-list row.
+- Duplicate punches are detected when the same employee has multiple daily rows for the same normalized customer.
+- The app uses `Time Taken` when present; otherwise it calculates duration from `Started` and `Completed`.
+- Data accuracy is read from the daily export `Accuracy %` column and shown per delivery and as an employee/overall average. Missing values are shown as N/A and excluded from averages.
 
-## Run on Windows
-```powershell
-python -m venv .venv
-.venv\Scripts\activate
-pip install -r requirements.txt
-streamlit run app.py
-```
-Upload the daily report and Master List from the sidebar.
-
-## Note
-Duplicate flags are alerts for verification, not proof of misconduct. The master list remains the source of assigned tasks; unmatched records should be checked rather than silently counted as delivered.
-
-
-## Data Accuracy
-The app reads the existing `Accuracy %` column from the daily Excel report. It preserves the original source values and does not calculate or overwrite them. It displays each delivery's recorded accuracy, the overall average on the management dashboard, and the selected employee's average on the employee-wise page. Blank or non-numeric values display as N/A and are excluded from averages. Employee-wise PDF and Excel exports include the accuracy information.
+## Notes
+- The daily task export does not include master customer IDs, so reconciliation is based on customer names.
+- Check `Review match` entries manually before treating them as confirmed deliveries.
+- This app processes files locally on the machine running Streamlit. It does not upload the Excel contents to a hosted service.
