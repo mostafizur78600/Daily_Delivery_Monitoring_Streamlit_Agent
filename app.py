@@ -1,0 +1,306 @@
+import io
+import re
+import unicodedata
+from collections import defaultdict
+from difflib import SequenceMatcher
+from datetime import datetime
+
+import pandas as pd
+import streamlit as st
+
+st.set_page_config(page_title="Daily Delivery Monitoring Agent", page_icon="📦", layout="wide")
+
+EMPLOYEE_NAMES = ["BHOLE URANG", "MINHAJUL ISLAM"]
+
+def normalize(value):
+    if pd.isna(value):
+        return ""
+    value = unicodedata.normalize("NFKD", str(value)).encode("ascii", "ignore").decode().lower()
+    value = re.sub(r"[^a-z0-9]+", " ", value)
+    return " ".join(value.split())
+
+def find_header_row(raw):
+    for i in range(min(len(raw), 30)):
+        vals = {normalize(v) for v in raw.iloc[i].tolist()}
+        if "employee" in vals and "customer" in vals and ("started" in vals or "completed" in vals):
+            return i
+    raise ValueError("Could not locate the task report header. Expected columns such as Employee, Customer, Started and Completed.")
+
+def read_daily(uploaded_file):
+    raw = pd.read_excel(uploaded_file, header=None)
+    header_row = find_header_row(raw)
+    df = pd.read_excel(uploaded_file, header=header_row)
+    df.columns = [str(c).strip() for c in df.columns]
+    required = ["Employee", "Customer"]
+    missing = [c for c in required if c not in df.columns]
+    if missing:
+        raise ValueError(f"Daily task file is missing required columns: {', '.join(missing)}")
+    for col in ["Started", "Completed", "Time Taken", "Status", "Title", "Task Address"]:
+        if col not in df.columns:
+            df[col] = pd.NA
+    df["Employee"] = df["Employee"].astype(str).str.strip().str.upper()
+    df["Customer_norm"] = df["Customer"].map(normalize)
+    df["Started_dt"] = pd.to_datetime(df["Started"], errors="coerce")
+    df["Completed_dt"] = pd.to_datetime(df["Completed"], errors="coerce")
+    return df
+
+def read_master(uploaded_file):
+    df = pd.read_excel(uploaded_file)
+    required = ["Name", "Owner"]
+    missing = [c for c in required if c not in df.columns]
+    if missing:
+        raise ValueError(f"Master list is missing required columns: {', '.join(missing)}")
+    if "Id" not in df.columns:
+        df["Id"] = ""
+    df["Employee"] = ""
+    owner_norm = df["Owner"].astype(str).str.upper()
+    for emp in EMPLOYEE_NAMES:
+        df.loc[owner_norm.str.contains(emp, na=False), "Employee"] = emp
+    df["Name_norm"] = df["Name"].map(normalize)
+    df = df[df["Employee"].isin(EMPLOYEE_NAMES)].copy()
+    if df.empty:
+        raise ValueError("No master-list records were found for BHOLE URANG or MINHAJUL ISLAM in the Owner column.")
+    return df
+
+def duration_text(row):
+    value = row.get("Time Taken")
+    if pd.notna(value):
+        if isinstance(value, pd.Timedelta):
+            seconds = int(value.total_seconds())
+            return f"{seconds//3600:02d}:{(seconds%3600)//60:02d}:{seconds%60:02d}"
+        if isinstance(value, datetime):
+            return value.strftime("%H:%M:%S")
+        return str(value)
+    start, end = row.get("Started_dt"), row.get("Completed_dt")
+    if pd.notna(start) and pd.notna(end):
+        seconds = max(0, int((end-start).total_seconds()))
+        return f"{seconds//3600:02d}:{(seconds%3600)//60:02d}:{seconds%60:02d}"
+    return ""
+
+def build_report(daily, master, fuzzy_threshold=0.88):
+    records = []
+    used_daily = set()
+    focus_daily = daily[daily["Employee"].isin(EMPLOYEE_NAMES)].copy()
+    # Count repeated punches per employee/customer across the full daily export.
+    punch_counts = focus_daily.groupby(["Employee", "Customer_norm"]).size().to_dict()
+
+    for emp in EMPLOYEE_NAMES:
+        emp_master = master[master["Employee"] == emp]
+        emp_daily = focus_daily[focus_daily["Employee"] == emp]
+        daily_rows = [(idx, row) for idx, row in emp_daily.iterrows() if row["Customer_norm"]]
+        for midx, mrow in emp_master.iterrows():
+            candidates = [(idx, row) for idx, row in daily_rows
+                          if idx not in used_daily and row["Customer_norm"] == mrow["Name_norm"]]
+            match_type = "Exact normalized name"
+            chosen = candidates[0] if candidates else None
+
+            if chosen is None:
+                best = None
+                for idx, row in daily_rows:
+                    if idx in used_daily:
+                        continue
+                    score = SequenceMatcher(None, mrow["Name_norm"], row["Customer_norm"]).ratio()
+                    if best is None or score > best[0]:
+                        best = (score, idx, row)
+                if best and best[0] >= fuzzy_threshold:
+                    chosen = (best[1], best[2])
+                    match_type = f"Possible name match ({best[0]:.0%})"
+
+            if chosen:
+                didx, drow = chosen
+                used_daily.add(didx)
+                duplicate_count = punch_counts.get((emp, drow["Customer_norm"]), 0)
+                status = "Delivered" if match_type == "Exact normalized name" else "Review match"
+                if duplicate_count > 1:
+                    punch_status = f"DOUBLE PUNCH ({duplicate_count} entries)"
+                else:
+                    punch_status = "No"
+                records.append({
+                    "Employee": emp, "Master Customer": mrow["Name"], "Master ID": mrow["Id"],
+                    "Daily Customer": drow["Customer"], "Task ID": drow["Title"],
+                    "Delivery Status": status, "Match Type": match_type,
+                    "Start Time": drow["Started_dt"], "End Time": drow["Completed_dt"],
+                    "Duration": duration_text(drow), "Double Punch": punch_status,
+                    "Daily Task Status": drow["Status"], "Address": drow["Task Address"]
+                })
+            else:
+                records.append({
+                    "Employee": emp, "Master Customer": mrow["Name"], "Master ID": mrow["Id"],
+                    "Daily Customer": "", "Task ID": "", "Delivery Status": "Not found in daily report",
+                    "Match Type": "No matching daily customer", "Start Time": pd.NaT, "End Time": pd.NaT,
+                    "Duration": "", "Double Punch": "N/A", "Daily Task Status": "", "Address": ""
+                })
+
+    details = pd.DataFrame(records)
+    # Extra daily entries not matched to a master row are shown for audit, but do not inflate master completion.
+    unmatched = focus_daily.loc[~focus_daily.index.isin(used_daily)]
+    extras = []
+    for _, row in unmatched.iterrows():
+        extras.append({
+            "Employee": row["Employee"], "Master Customer": "", "Master ID": "",
+            "Daily Customer": row["Customer"], "Task ID": row["Title"],
+            "Delivery Status": "Daily entry not in master list", "Match Type": "No master-list match",
+            "Start Time": row["Started_dt"], "End Time": row["Completed_dt"],
+            "Duration": duration_text(row),
+            "Double Punch": (f"DOUBLE PUNCH ({punch_counts.get((row['Employee'], row['Customer_norm']), 0)} entries)"
+                             if punch_counts.get((row["Employee"], row["Customer_norm"]), 0) > 1 else "No"),
+            "Daily Task Status": row["Status"], "Address": row["Task Address"]
+        })
+    if extras:
+        details = pd.concat([details, pd.DataFrame(extras)], ignore_index=True)
+    return details, focus_daily
+
+def to_excel(details, daily, master):
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        # Dashboard summary
+        summary = []
+        for emp in EMPLOYEE_NAMES:
+            m = master[master["Employee"] == emp]
+            d = details[(details["Employee"] == emp) & (details["Master ID"].astype(str) != "")]
+            total = len(m)
+            delivered = int(d["Delivery Status"].isin(["Delivered", "Review match"]).sum())
+            missing = int((d["Delivery Status"] == "Not found in daily report").sum())
+            doubles = int(d["Double Punch"].astype(str).str.startswith("DOUBLE PUNCH").sum())
+            daily_count = int((daily["Employee"] == emp).sum())
+            summary.append({"Employee": emp, "Master Tasks": total, "Delivered/Matched": delivered,
+                            "Not Found": missing, "Daily Entries": daily_count, "Double Punches": doubles,
+                            "Completion %": delivered / total if total else 0})
+        pd.DataFrame(summary).to_excel(writer, index=False, sheet_name="Dashboard")
+        details.to_excel(writer, index=False, sheet_name="Employee-wise List")
+    output.seek(0)
+    return output.getvalue()
+
+def to_pdf(details, master, daily):
+    try:
+        from reportlab.lib import colors
+        from reportlab.lib.pagesizes import A4, landscape
+        from reportlab.lib.styles import getSampleStyleSheet
+        from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+        from reportlab.lib.units import mm
+    except ImportError:
+        return None
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=landscape(A4), rightMargin=12*mm, leftMargin=12*mm,
+                            topMargin=12*mm, bottomMargin=12*mm)
+    styles = getSampleStyleSheet()
+    story = [Paragraph("Daily Delivery Monitoring Report", styles["Title"]),
+             Paragraph(f"Daily entries for selected employees: {len(daily)}", styles["Normal"]), Spacer(1, 8)]
+    data = [["Employee", "Master", "Delivered", "Not found", "Double punches"]]
+    for emp in EMPLOYEE_NAMES:
+        m = master[master["Employee"] == emp]
+        d = details[(details["Employee"] == emp) & (details["Master ID"].astype(str) != "")]
+        data.append([emp, len(m), int(d["Delivery Status"].isin(["Delivered","Review match"]).sum()),
+                     int((d["Delivery Status"] == "Not found in daily report").sum()),
+                     int(d["Double Punch"].astype(str).str.startswith("DOUBLE PUNCH").sum())])
+    table = Table(data, repeatRows=1)
+    table.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#17365D")),
+                               ("TEXTCOLOR",(0,0),(-1,0),colors.white),
+                               ("GRID",(0,0),(-1,-1),0.4,colors.grey),
+                               ("PADDING",(0,0),(-1,-1),6)]))
+    story += [table, Spacer(1, 10), Paragraph("Employee-wise delivery details", styles["Heading2"])]
+    rows = [["Employee","Master customer","Daily customer","Status","Start","End","Duration","Punch"]]
+    for _, r in details.iterrows():
+        rows.append([str(r.get("Employee","")), str(r.get("Master Customer",""))[:28],
+                     str(r.get("Daily Customer",""))[:28], str(r.get("Delivery Status",""))[:22],
+                     str(r.get("Start Time",""))[:16], str(r.get("End Time",""))[:16],
+                     str(r.get("Duration","")), str(r.get("Double Punch",""))[:18]])
+    table2 = Table(rows, repeatRows=1, colWidths=[24*mm,35*mm,35*mm,37*mm,25*mm,25*mm,20*mm,30*mm])
+    table2.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#1F4E78")),
+                                ("TEXTCOLOR",(0,0),(-1,0),colors.white),
+                                ("GRID",(0,0),(-1,-1),0.25,colors.grey),
+                                ("FONTSIZE",(0,0),(-1,-1),7),
+                                ("VALIGN",(0,0),(-1,-1),"TOP"),
+                                ("PADDING",(0,0),(-1,-1),4)]))
+    story.append(table2)
+    doc.build(story)
+    buf.seek(0)
+    return buf.getvalue()
+
+st.title("📦 Daily Delivery Monitoring Agent")
+st.caption("Upload the daily task export and the master customer list. The agent automatically scopes the report to BHOLE URANG and MINHAJUL ISLAM.")
+with st.sidebar:
+    st.header("Upload files")
+    daily_file = st.file_uploader("Daily task Excel", type=["xlsx", "xls"], key="daily")
+    master_file = st.file_uploader("Master list Excel", type=["xlsx", "xls"], key="master")
+    st.divider()
+    st.caption("Employee scope is fixed to the two names found in your master-list workflow.")
+    fuzzy = st.slider("Possible name-match threshold", 0.70, 1.00, 0.88, 0.01,
+                      help="Fuzzy matches are marked Review match, not automatically counted as exact delivery.")
+
+if daily_file and master_file:
+    try:
+        daily = read_daily(daily_file)
+        master = read_master(master_file)
+        report, focus_daily = build_report(daily, master, fuzzy)
+        master_records = report[report["Master ID"].astype(str) != ""]
+        delivered = int(master_records["Delivery Status"].isin(["Delivered", "Review match"]).sum())
+        missing = int((master_records["Delivery Status"] == "Not found in daily report").sum())
+        doubles = int(master_records["Double Punch"].astype(str).str.startswith("DOUBLE PUNCH").sum())
+        total = len(master_records)
+        completion = delivered / total if total else 0
+
+        tab1, tab2 = st.tabs(["📊 Dashboard", "👤 Employee-wise List"])
+        with tab1:
+            st.subheader("Overall performance")
+            c1,c2,c3,c4,c5 = st.columns(5)
+            c1.metric("Master tasks", total)
+            c2.metric("Delivered / matched", delivered)
+            c3.metric("Not found", missing)
+            c4.metric("Double punches", doubles)
+            c5.metric("Completion", f"{completion:.1%}")
+            summary_rows=[]
+            for emp in EMPLOYEE_NAMES:
+                m = master[master["Employee"] == emp]
+                d = master_records[master_records["Employee"] == emp]
+                done = int(d["Delivery Status"].isin(["Delivered","Review match"]).sum())
+                summary_rows.append({"Employee":emp, "Master tasks":len(m), "Delivered":done,
+                                     "Not found":int((d["Delivery Status"]=="Not found in daily report").sum()),
+                                     "Daily entries":int((focus_daily["Employee"]==emp).sum()),
+                                     "Double punches":int(d["Double Punch"].astype(str).str.startswith("DOUBLE PUNCH").sum()),
+                                     "Completion":f"{done/len(m):.1%}" if len(m) else "0%"})
+            st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
+            st.subheader("Missing deliveries")
+            missing_df = master_records[master_records["Delivery Status"]=="Not found in daily report"][["Employee","Master Customer","Master ID","Delivery Status"]]
+            if missing_df.empty:
+                st.success("All master-list customers have a matching daily entry.")
+            else:
+                st.dataframe(missing_df, use_container_width=True, hide_index=True)
+            extras = report[report["Delivery Status"]=="Daily entry not in master list"]
+            if not extras.empty:
+                st.subheader("Daily entries not found in master list")
+                st.dataframe(extras[["Employee","Daily Customer","Task ID","Start Time","End Time","Duration","Double Punch"]], use_container_width=True, hide_index=True)
+
+        with tab2:
+            st.subheader("Employee-wise delivery records")
+            selected_emp = st.selectbox("Select employee", EMPLOYEE_NAMES)
+            emp_df = report[report["Employee"]==selected_emp].copy()
+            status_filter = st.multiselect("Filter delivery status", sorted(emp_df["Delivery Status"].dropna().unique()),
+                                           default=sorted(emp_df["Delivery Status"].dropna().unique()))
+            emp_df = emp_df[emp_df["Delivery Status"].isin(status_filter)]
+            st.dataframe(emp_df, use_container_width=True, hide_index=True)
+            st.caption("Start/end timestamps come from the Started and Completed columns in the daily export. Duration uses Time Taken when supplied.")
+        st.divider()
+        colx, colp = st.columns(2)
+        with colx:
+            st.download_button("⬇️ Download Excel report", data=to_excel(report, focus_daily, master),
+                               file_name="Daily_Delivery_Monitoring_Report.xlsx",
+                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                               use_container_width=True)
+        with colp:
+            pdf_data = to_pdf(report, master, focus_daily)
+            if pdf_data:
+                st.download_button("⬇️ Download PDF report", data=pdf_data,
+                                   file_name="Daily_Delivery_Monitoring_Report.pdf",
+                                   mime="application/pdf", use_container_width=True)
+            else:
+                st.info("Install reportlab to enable PDF export.")
+    except Exception as e:
+        st.error(f"Could not process the uploaded files: {e}")
+else:
+    st.info("Upload both Excel files from the sidebar to generate the dashboard.")
+    st.markdown("""
+    **Expected inputs**
+    - Daily task export with columns including `Employee`, `Customer`, `Started`, `Completed`, `Time Taken`, and `Status`. The app detects the header row even when the report has title rows above it.
+    - Master list with `Name`, `Owner`, and optionally `Id`.
+    """)
