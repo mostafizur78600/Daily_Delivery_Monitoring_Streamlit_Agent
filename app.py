@@ -202,11 +202,26 @@ with t1:
         ed=view.groupby("Employee").size().reset_index(name="Deliveries").sort_values("Deliveries",ascending=False)
         st.plotly_chart(px.bar(ed,x="Employee",y="Deliveries",title="Deliveries by employee"),use_container_width=True)
     st.subheader("Master list completion")
-    mc=st.columns(3)
-    mc[0].metric("Master assignments",len(m))
-    mc[1].metric("Delivered",int(m["Delivery Status"].eq("Delivered").sum()))
-    mc[2].metric("Not found",int(m["Delivery Status"].ne("Delivered").sum()))
-    st.dataframe(m[["Employee","Title","Customer","Task Address","Delivery Status"]],use_container_width=True,hide_index=True)
+    master_total = len(m)
+    master_delivered = int(m["Delivery Status"].eq("Delivered").sum())
+    master_missing = int(m["Delivery Status"].ne("Delivered").sum())
+    delivered_pct = (master_delivered / master_total * 100) if master_total else 0
+    missing_pct = (master_missing / master_total * 100) if master_total else 0
+
+    mc=st.columns(4)
+    mc[0].metric("Total master assignments", master_total)
+    mc[1].metric("Delivered", f"{master_delivered:,}", f"{delivered_pct:.1f}% of master list")
+    mc[2].metric("Not found", f"{master_missing:,}", f"{missing_pct:.1f}% of master list")
+    mc[3].metric("Overall completion", f"{delivered_pct:.1f}%")
+    st.progress(delivered_pct / 100, text=f"{master_delivered} of {master_total} master assignments delivered ({delivered_pct:.1f}%)")
+
+    # Sort pending / missing master assignments first so they are immediately visible.
+    master_display = m[["Employee","Title","Customer","Task Address","Delivery Status"]].copy()
+    master_display["_sort"] = master_display["Delivery Status"].map(
+        {"Not found in daily report": 0, "Delivered": 1}
+    ).fillna(2)
+    master_display = master_display.sort_values(["_sort","Employee","Title"]).drop(columns="_sort")
+    st.dataframe(master_display,use_container_width=True,hide_index=True)
     st.subheader("Double punch review")
     flagged=view[view["Punch Check"].ne("Normal")]
     if flagged.empty: st.success("No possible duplicate punches detected in this period.")
