@@ -212,9 +212,16 @@ def to_excel(details, daily, master):
             avg_accuracy = emp_daily["Accuracy %"].mean()
             first_start = emp_daily["Started_dt"].min()
             last_end = emp_daily["Completed_dt"].max()
+            emp_seconds = emp_daily["Time Taken"].map(duration_seconds)
+            short_count = int((emp_seconds < 20).sum())
+            normal_count = int(((emp_seconds >= 20) & (emp_seconds <= 420)).sum())
+            long_count = int((emp_seconds > 420).sum())
             summary.append({"Employee": emp, "Master Tasks": total, "Delivered/Matched": delivered,
                             "Not Found": missing, "Daily Entries": daily_count,
                             "First Task Start": first_start, "Last Task End": last_end,
+                            "Below 20 sec (SHORT)": short_count,
+                            "20 sec to 7 min (NORMAL)": normal_count,
+                            "More than 7 min (LONG)": long_count,
                             "Double Punches": doubles, "Completion %": delivered / total if total else 0,
                             "Average Data Accuracy (%)": avg_accuracy})
         pd.DataFrame(summary).to_excel(writer, index=False, sheet_name="Dashboard")
@@ -343,7 +350,7 @@ if daily_file and master_file:
             d1.metric("Below 20 seconds · SHORT", short_count)
             d2.metric("20 seconds to 7 minutes · NORMAL", normal_count)
             d3.metric("More than 7 minutes · LONG", long_count)
-            st.caption("SHORT deliveries are highlighted yellow. NORMAL deliveries have no warning. LONG deliveries are highlighted red.")
+            st.caption("The employee summary below also shows each person's SHORT, NORMAL and LONG counts. SHORT deliveries are highlighted yellow. NORMAL deliveries have no warning. LONG deliveries are highlighted red.")
 
             summary_rows=[]
             for emp in EMPLOYEE_NAMES:
@@ -353,11 +360,18 @@ if daily_file and master_file:
                 emp_daily = focus_daily[focus_daily["Employee"] == emp]
                 first_start = emp_daily["Started_dt"].min()
                 last_end = emp_daily["Completed_dt"].max()
+                emp_seconds = emp_daily["Time Taken"].map(duration_seconds)
+                short_count = int((emp_seconds < 20).sum())
+                normal_count = int(((emp_seconds >= 20) & (emp_seconds <= 420)).sum())
+                long_count = int((emp_seconds > 420).sum())
                 summary_rows.append({"Employee":emp, "Master tasks":len(m), "Delivered":done,
                                      "Not found":int((d["Delivery Status"]=="Not found in daily report").sum()),
                                      "Daily entries":len(emp_daily),
                                      "First task start":first_start.strftime("%d-%b-%Y %H:%M:%S") if pd.notna(first_start) else "N/A",
                                      "Last task end":last_end.strftime("%d-%b-%Y %H:%M:%S") if pd.notna(last_end) else "N/A",
+                                     "Below 20 sec (SHORT)":short_count,
+                                     "20 sec to 7 min (NORMAL)":normal_count,
+                                     "More than 7 min (LONG)":long_count,
                                      "Double punches":int(d["Double Punch"].astype(str).str.startswith("DOUBLE PUNCH").sum()),
                                      "Completion":f"{done/len(m):.1%}" if len(m) else "0%",
                                      "Average data accuracy": (f"{emp_daily['Accuracy %'].mean():.2f}%"
