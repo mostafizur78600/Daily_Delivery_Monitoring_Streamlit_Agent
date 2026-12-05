@@ -100,16 +100,20 @@ def duration_seconds(value):
         return None
 
 def duration_alert(value):
-    """Under 20 seconds is normal; over 7 minutes is flagged red."""
+    """Under 20 seconds is short/yellow; 20 seconds through 7 minutes is normal; over 7 minutes is red."""
     seconds = duration_seconds(value)
     if seconds is None:
         return "N/A"
+    if seconds < 20:
+        return "SHORT (<20 sec)"
     if seconds > 7 * 60:
         return "LONG (>7 min)"
     return "Normal"
 
 def style_duration_alert(dataframe):
     def color_alert(value):
+        if value == "SHORT (<20 sec)":
+            return "background-color: #FFF2CC; color: #7F6000; font-weight: 600"
         if value == "LONG (>7 min)":
             return "background-color: #F4CCCC; color: #990000; font-weight: 600"
         return ""
@@ -220,10 +224,14 @@ def to_excel(details, daily, master):
         headers = {cell.value: cell.column for cell in ws[1]}
         alert_col = headers.get("Duration Alert")
         if alert_col:
+            yellow = PatternFill(fill_type="solid", fgColor="FFF2CC")
             red = PatternFill(fill_type="solid", fgColor="F4CCCC")
             for row_num in range(2, ws.max_row + 1):
                 cell = ws.cell(row=row_num, column=alert_col)
-                if cell.value == "LONG (>7 min)":
+                if cell.value == "SHORT (<20 sec)":
+                    cell.fill = yellow
+                    cell.font = Font(color="7F6000", bold=True)
+                elif cell.value == "LONG (>7 min)":
                     cell.fill = red
                     cell.font = Font(color="990000", bold=True)
     output.seek(0)
@@ -244,7 +252,7 @@ def to_pdf(details, master, daily):
     styles = getSampleStyleSheet()
     story = [Paragraph("Daily Delivery Monitoring Report", styles["Title"]),
              Paragraph(f"Daily entries for selected employees: {len(daily)}", styles["Normal"]),
-             Paragraph("Duration rule: under 20 seconds = Normal; over 7 minutes = Red alert.", styles["Normal"]), Spacer(1, 8)]
+             Paragraph("Duration rules: below 20 seconds = SHORT (yellow); 20 seconds to 7 minutes = NORMAL; over 7 minutes = LONG (red).", styles["Normal"]), Spacer(1, 8)]
     data = [["Employee", "Master", "Delivered", "Not found", "First task start", "Last task end", "Double punches", "Avg. accuracy"]]
     for emp in EMPLOYEE_NAMES:
         m = master[master["Employee"] == emp]
@@ -280,6 +288,9 @@ def to_pdf(details, master, daily):
                                 ("FONTSIZE",(0,0),(-1,-1),7),
                                 ("VALIGN",(0,0),(-1,-1),"TOP"),
                                 ("PADDING",(0,0),(-1,-1),4)] +
+                               [("BACKGROUND", (7, i), (7, i), colors.HexColor("#FFF2CC"))
+                                for i, record in enumerate(details.to_dict("records"), start=1)
+                                if record.get("Duration Alert") == "SHORT (<20 sec)"] +
                                [("BACKGROUND", (7, i), (7, i), colors.HexColor("#F4CCCC"))
                                 for i, record in enumerate(details.to_dict("records"), start=1)
                                 if record.get("Duration Alert") == "LONG (>7 min)"]))
@@ -322,6 +333,18 @@ if daily_file and master_file:
             c4.metric("Double punches", doubles)
             c5.metric("Completion", f"{completion:.1%}")
             c6.metric("Avg. data accuracy", f"{avg_accuracy:.2f}%" if pd.notna(avg_accuracy) else "N/A")
+
+            daily_duration_seconds = focus_daily["Time Taken"].map(duration_seconds)
+            short_count = int((daily_duration_seconds < 20).sum())
+            normal_count = int(((daily_duration_seconds >= 20) & (daily_duration_seconds <= 420)).sum())
+            long_count = int((daily_duration_seconds > 420).sum())
+            st.subheader("Delivery duration overview")
+            d1, d2, d3 = st.columns(3)
+            d1.metric("Below 20 seconds · SHORT", short_count)
+            d2.metric("20 seconds to 7 minutes · NORMAL", normal_count)
+            d3.metric("More than 7 minutes · LONG", long_count)
+            st.caption("SHORT deliveries are highlighted yellow. NORMAL deliveries have no warning. LONG deliveries are highlighted red.")
+
             summary_rows=[]
             for emp in EMPLOYEE_NAMES:
                 m = master[master["Employee"] == emp]
@@ -340,7 +363,7 @@ if daily_file and master_file:
                                      "Average data accuracy": (f"{emp_daily['Accuracy %'].mean():.2f}%"
                                                                if pd.notna(emp_daily['Accuracy %'].mean()) else "N/A")})
             st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
-            st.markdown("**Delivery duration rules:** Under 20 seconds = Normal · More than 7 minutes = 🟥 Red alert · 20 seconds to 7 minutes = Normal")
+            st.markdown("**Delivery duration rules:** Below 20 seconds = 🟨 SHORT · 20 seconds to 7 minutes = NORMAL · More than 7 minutes = 🟥 LONG")
             st.subheader("Missing deliveries")
             missing_df = master_records[master_records["Delivery Status"]=="Not found in daily report"][["Employee","Master Customer","Master ID","Delivery Status"]]
             if missing_df.empty:
@@ -360,7 +383,7 @@ if daily_file and master_file:
                                            default=sorted(emp_df["Delivery Status"].dropna().unique()))
             emp_df = emp_df[emp_df["Delivery Status"].isin(status_filter)]
             st.dataframe(style_duration_alert(emp_df), use_container_width=True, hide_index=True)
-            st.caption("Under 20 seconds is normal. Durations over 7 minutes are highlighted red. Durations from 20 seconds through 7 minutes are normal. Duration uses Time Taken when supplied, otherwise it is calculated from Started and Completed.")
+            st.caption("🟨 SHORT: below 20 seconds. NORMAL: 20 seconds through 7 minutes. 🟥 LONG: more than 7 minutes. Duration uses Time Taken when supplied, otherwise it is calculated from Started and Completed.")
         st.divider()
         colx, colp = st.columns(2)
         with colx:
