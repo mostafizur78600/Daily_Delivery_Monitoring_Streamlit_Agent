@@ -123,26 +123,25 @@ def style_duration_alert(dataframe):
 
 def build_report(daily, master, fuzzy_threshold=0.88):
     records = []
-    used_daily = set()
     focus_daily = daily[daily["Employee"].isin(EMPLOYEE_NAMES)].copy()
-    # Count repeated punches per employee/customer across the full daily export.
     punch_counts = focus_daily.groupby(["Employee", "Customer_norm"]).size().to_dict()
 
     for emp in EMPLOYEE_NAMES:
         emp_master = master[master["Employee"] == emp]
         emp_daily = focus_daily[focus_daily["Employee"] == emp]
         daily_rows = [(idx, row) for idx, row in emp_daily.iterrows() if row["Customer_norm"]]
-        for midx, mrow in emp_master.iterrows():
-            candidates = [(idx, row) for idx, row in daily_rows
-                          if idx not in used_daily and row["Customer_norm"] == mrow["Name_norm"]]
+
+        # Match by employee + normalized customer name. A daily name may be reused
+        # for duplicate master rows, and repeated daily punches remain visible as duplicates.
+        for _, mrow in emp_master.iterrows():
+            exact = [(idx, row) for idx, row in daily_rows
+                     if row["Customer_norm"] == mrow["Name_norm"]]
+            chosen = exact[0] if exact else None
             match_type = "Exact normalized name"
-            chosen = candidates[0] if candidates else None
 
             if chosen is None:
                 best = None
                 for idx, row in daily_rows:
-                    if idx in used_daily:
-                        continue
                     score = SequenceMatcher(None, mrow["Name_norm"], row["Customer_norm"]).ratio()
                     if best is None or score > best[0]:
                         best = (score, idx, row)
@@ -151,46 +150,49 @@ def build_report(daily, master, fuzzy_threshold=0.88):
                     match_type = f"Possible name match ({best[0]:.0%})"
 
             if chosen:
-                didx, drow = chosen
-                used_daily.add(didx)
+                _, drow = chosen
                 duplicate_count = punch_counts.get((emp, drow["Customer_norm"]), 0)
                 status = "Delivered" if match_type == "Exact normalized name" else "Review match"
-                if duplicate_count > 1:
-                    punch_status = f"DOUBLE PUNCH ({duplicate_count} entries)"
-                else:
-                    punch_status = "No"
+                punch_status = f"DOUBLE PUNCH ({duplicate_count} entries)" if duplicate_count > 1 else "No"
                 records.append({
                     "Employee": emp, "Master Customer": mrow["Name"], "Master ID": mrow["Id"],
                     "Daily Customer": drow["Customer"], "Task ID": drow["Title"],
                     "Delivery Status": status, "Match Type": match_type,
                     "Start Time": drow["Started_dt"], "End Time": drow["Completed_dt"],
                     "Duration": duration_text(drow), "Duration Alert": duration_alert(duration_text(drow)),
-                    "Data Accuracy (%)": drow["Accuracy %"], "Double Punch": punch_status, "Daily Task Status": drow["Status"], "Address": drow["Task Address"]
+                    "Data Accuracy (%)": drow["Accuracy %"], "Double Punch": punch_status,
+                    "Daily Task Status": drow["Status"], "Address": drow["Task Address"]
                 })
             else:
                 records.append({
                     "Employee": emp, "Master Customer": mrow["Name"], "Master ID": mrow["Id"],
                     "Daily Customer": "", "Task ID": "", "Delivery Status": "Not found in daily report",
                     "Match Type": "No matching daily customer", "Start Time": pd.NaT, "End Time": pd.NaT,
-                    "Duration": "", "Duration Alert": "N/A", "Data Accuracy (%)": pd.NA, "Double Punch": "N/A",
-                    "Daily Task Status": "", "Address": ""
+                    "Duration": "", "Duration Alert": "N/A", "Data Accuracy (%)": pd.NA,
+                    "Double Punch": "N/A", "Daily Task Status": "", "Address": ""
                 })
 
     details = pd.DataFrame(records)
-    # Extra daily entries not matched to a master row are shown for audit, but do not inflate master completion.
-    unmatched = focus_daily.loc[~focus_daily.index.isin(used_daily)]
+
+    # Only show a daily entry as "not found in master" when its normalized name
+    # truly does not exist in that employee's master list. Repeated punches for
+    # valid master names are excluded from this table and shown in the double-punch table.
     extras = []
-    for _, row in unmatched.iterrows():
-        extras.append({
-            "Employee": row["Employee"], "Master Customer": "", "Master ID": "",
-            "Daily Customer": row["Customer"], "Task ID": row["Title"],
-            "Delivery Status": "Daily entry not in master list", "Match Type": "No master-list match",
-            "Start Time": row["Started_dt"], "End Time": row["Completed_dt"],
-            "Duration": duration_text(row), "Duration Alert": duration_alert(duration_text(row)),
-            "Data Accuracy (%)": row["Accuracy %"], "Double Punch": (f"DOUBLE PUNCH ({punch_counts.get((row['Employee'], row['Customer_norm']), 0)} entries)"
-                             if punch_counts.get((row["Employee"], row["Customer_norm"]), 0) > 1 else "No"),
-            "Daily Task Status": row["Status"], "Address": row["Task Address"]
-        })
+    for emp in EMPLOYEE_NAMES:
+        emp_master_names = set(master.loc[master["Employee"] == emp, "Name_norm"].dropna())
+        emp_daily = focus_daily[focus_daily["Employee"] == emp]
+        for _, row in emp_daily.iterrows():
+            if not row["Customer_norm"] or row["Customer_norm"] in emp_master_names:
+                continue
+            extras.append({
+                "Employee": row["Employee"], "Master Customer": "", "Master ID": "",
+                "Daily Customer": row["Customer"], "Task ID": row["Title"],
+                "Delivery Status": "Daily entry not in master list", "Match Type": "No master-list name match",
+                "Start Time": row["Started_dt"], "End Time": row["Completed_dt"],
+                "Duration": duration_text(row), "Duration Alert": duration_alert(duration_text(row)),
+                "Data Accuracy (%)": row["Accuracy %"], "Double Punch": "No",
+                "Daily Task Status": row["Status"], "Address": row["Task Address"]
+            })
     if extras:
         details = pd.concat([details, pd.DataFrame(extras)], ignore_index=True)
     return details, focus_daily
@@ -388,6 +390,27 @@ if daily_file and master_file:
             if not extras.empty:
                 st.subheader("Daily entries not found in master list")
                 st.dataframe(extras[["Employee","Daily Customer","Task ID","Start Time","End Time","Duration","Duration Alert","Data Accuracy (%)","Double Punch"]], use_container_width=True, hide_index=True)
+
+            st.subheader("Double punch records")
+            duplicate_groups = focus_daily[focus_daily["Customer_norm"].ne("")].groupby(
+                ["Employee", "Customer_norm"], dropna=False
+            ).filter(lambda group: len(group) > 1)
+            if duplicate_groups.empty:
+                st.success("No double punches detected.")
+            else:
+                double_punch_table = duplicate_groups[[
+                    "Employee", "Customer", "Title", "Started_dt", "Completed_dt", "Time Taken", "Accuracy %"
+                ]].copy()
+                double_punch_table = double_punch_table.rename(columns={
+                    "Customer": "Customer", "Title": "Task ID", "Started_dt": "Start Time",
+                    "Completed_dt": "End Time", "Time Taken": "Duration", "Accuracy %": "Data Accuracy (%)"
+                })
+                duplicate_counts = duplicate_groups.groupby(["Employee", "Customer_norm"]).size().rename("Punch Count")
+                double_punch_table["Punch Count"] = [
+                    int(duplicate_counts.loc[(row["Employee"], normalize(row["Customer"]))])
+                    for _, row in double_punch_table.iterrows()
+                ]
+                st.dataframe(double_punch_table, use_container_width=True, hide_index=True)
 
         with tab2:
             st.subheader("Employee-wise delivery records")
